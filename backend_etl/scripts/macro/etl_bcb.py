@@ -1,18 +1,44 @@
+"""
+ETL: Séries do SGS (Banco Central) → dados_macroeconomicos.banco_central_sgs
+==============================================================================
+Carga INCREMENTAL (desde 25/09/2026). Para cada série, o ETL olha a última
+data já gravada e decide:
+
+  - diárias (dólar, Meta Selic, Selic efetiva): recoleta só os últimos
+    JANELA_DIARIAS_DIAS dias (1 requisição, em vez de ~7 blocos de 5 anos);
+  - mensais NÃO revisadas (IPCA, aberturas, núcleos, IGP-M): recoleta os
+    últimos JANELA_MENSAIS_MESES meses — mas só quando um mês novo já pode
+    ter sido publicado; antes disso, nem consulta a API;
+  - mensais REVISADAS (IBC-Br, crédito, PIB mensal): série inteira, e só
+    quando sai um mês novo — a divulgação revisa o histórico (no IBC-Br com
+    ajuste sazonal, a série toda), então não basta anexar o mês novo;
+  - Selic acumulada no mês (4390): o mês corrente é parcial e muda todo dia;
+  - anual (meta de inflação): só na virada do ano.
+
+`--completo` recoleta tudo (rede de segurança semanal no pipeline e primeira
+carga). Série que falha não é tocada: continua a versão anterior.
+A gravação usa utils.mesclar_incremento (sem DML — Sandbox).
+
+Como usar:
+    python etl_bcb.py              (incremental — o que roda no dia a dia)
+    python etl_bcb.py --completo   (recarga de todas as séries)
+"""
+
 import sys
 import os
 import time
+import argparse
 import requests
 import pandas as pd
 import warnings
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 
 # ==============================================================================
 # 1. CONFIGURAÇÃO DE LOGS E AMBIENTE
 # ==============================================================================
-# Configuração de Logs
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -20,7 +46,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Configuração de Importação
 try:
     BASE_DIR = Path(__file__).resolve().parent.parent
 except NameError:
@@ -32,7 +57,6 @@ if str(BASE_DIR) not in sys.path:
 try:
     import utils
     import transformations as tr
-    
 except ImportError:
     logger.critical(f"Módulo 'utils.py' não encontrado em: {BASE_DIR}")
     sys.exit(1)
@@ -56,9 +80,17 @@ MAX_RETRIES = 3
 # Blocos anteriores ao início da série voltam vazios (404), sem custo relevante.
 START_YEAR_CHUNKING = 1980
 START_YEAR_CHUNKING_DIARIAS = 1995
-SERIES_DIARIAS = {'1', '432', '1178'}
 CHUNK_SIZE_YEARS = 5
 URL_SGS = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{codigo}/dados?formato=json"
+
+# Carga incremental
+JANELA_DIARIAS_DIAS = 30
+JANELA_MENSAIS_MESES = 3
+SERIES_DIARIAS = {'1', '432', '1178'}
+SERIES_ANUAIS = {'13521'}
+SERIES_PARCIAIS = {'4390'}                  # mês corrente parcial, muda todo dia
+SERIES_DEFASAGEM_ZERO = {'189'}             # IGP-M sai no fim do próprio mês de referência
+SERIES_REVISADAS = {'24363', '24364', '4380', '20714', '20715', '20716', '25351', '20783'}
 
 # Códigos conferidos contra o nome oficial no SGS (serviço FachadaWSSGS) em
 # 24/09/2026. Aberturas e núcleos do IPCA também conferidos contra os valores
@@ -106,13 +138,44 @@ SERIES_SGS: Dict[str, str] = {
 }
 
 # ==============================================================================
-# 3. FUNÇÕES DE EXTRAÇÃO
+# 3. PLANEJAMENTO — o que buscar de cada série
+# ==============================================================================
+def planejar(codigo: str, ultima: Optional[pd.Timestamp], hoje: pd.Timestamp,
+             completo: bool) -> Tuple[str, Optional[pd.Timestamp]]:
+    """
+    Retorna (ação, data de corte). Ações:
+      'completa' — série inteira;  'janela' — a partir do corte;
+      'pular'    — nenhum dado novo pode ter sido publicado ainda.
+    """
+    if completo or ultima is None:
+        return 'completa', None
+    if codigo in SERIES_DIARIAS:
+        return 'janela', ultima - pd.Timedelta(days=JANELA_DIARIAS_DIAS)
+    if codigo in SERIES_ANUAIS:
+        return ('pular', None) if ultima.year >= hoje.year else ('completa', None)
+    if codigo in SERIES_PARCIAIS:
+        return 'janela', ultima - pd.DateOffset(months=JANELA_MENSAIS_MESES)
+
+    # Mensal: o mês seguinte ao último gravado só pode existir depois de encerrado
+    # (ou, para o IGP-M, a partir do próprio mês de referência).
+    mes_atual = hoje.to_period('M').to_timestamp()
+    proximo = ultima.to_period('M').to_timestamp() + pd.DateOffset(months=1)
+    defasagem = 0 if codigo in SERIES_DEFASAGEM_ZERO else 1
+    if proximo > mes_atual - pd.DateOffset(months=defasagem):
+        return 'pular', None
+    if codigo in SERIES_REVISADAS:
+        return 'completa', None
+    return 'janela', ultima - pd.DateOffset(months=JANELA_MENSAIS_MESES)
+
+
+# ==============================================================================
+# 4. EXTRAÇÃO E TRATAMENTO
 # ==============================================================================
 def fetch_bcb_chunk(codigo_sgs: str, data_ini: str, data_fim: str) -> Optional[pd.DataFrame]:
     """
     Realiza requisição de um período específico para a API do SGS, com retry.
     Retorna None se todas as tentativas falharem — diferente de um DataFrame
-    vazio, que é resposta válida (período anterior ao início da série).
+    vazio, que é resposta válida (período sem observações).
     """
     url = f"{URL_SGS.format(codigo=codigo_sgs)}&dataInicial={data_ini}&dataFinal={data_fim}"
     for tentativa in range(1, MAX_RETRIES + 1):
@@ -129,142 +192,139 @@ def fetch_bcb_chunk(codigo_sgs: str, data_ini: str, data_fim: str) -> Optional[p
                 time.sleep(5 * tentativa)
     return None
 
-def processar_serie_bcb(codigo_sgs: str, nome_indicador: str) -> pd.DataFrame:
-    """
-    Orquestra a extração de uma série temporal do BCB.
-    Tenta download completo; se a API recusar (séries diárias têm limite de
-    10 anos por consulta), faz download fracionado. Se qualquer fração
-    falhar, a série inteira é descartada — nunca retorna série com buraco.
-    """
-    logger.info(f"Processando: {nome_indicador} (SGS {codigo_sgs})")
 
-    df = pd.DataFrame()
-
-    # Estratégia 1: Download Completo
+def baixar_serie_completa(codigo_sgs: str) -> Optional[pd.DataFrame]:
+    """
+    Série inteira. Tenta uma consulta só; se a API recusar (séries diárias têm
+    limite de 10 anos por consulta), baixa em blocos. Se qualquer bloco falhar,
+    devolve None — nunca uma série com buraco.
+    """
     try:
         response = requests.get(URL_SGS.format(codigo=codigo_sgs), timeout=TIMEOUT_SECONDS)
-
         # Códigos 400/406 indicam violação de janela de tempo (séries diárias) ou erro na query
         if response.status_code != 200:
             raise ValueError("API limit exceeded or error. Switching to chunking strategy.")
-
-        df = pd.DataFrame(response.json())
-
-    # Estratégia 2: Download Fracionado (Chunking)
+        return pd.DataFrame(response.json())
     except (ValueError, requests.exceptions.RequestException):
         inicio = START_YEAR_CHUNKING_DIARIAS if codigo_sgs in SERIES_DIARIAS else START_YEAR_CHUNKING
-        logger.info(f"   -> Iniciando download fracionado ({inicio}-hoje)...")
-
+        logger.info(f"   -> Download fracionado ({inicio}-hoje)...")
         chunks: List[pd.DataFrame] = []
         ano_atual = datetime.now().year
-
         for ano_inicio in range(inicio, ano_atual + 1, CHUNK_SIZE_YEARS):
             ano_fim = min(ano_inicio + (CHUNK_SIZE_YEARS - 1), ano_atual)
-            dt_ini = f"01/01/{ano_inicio}"
-            dt_fim = f"31/12/{ano_fim}"
-
-            df_chunk = fetch_bcb_chunk(codigo_sgs, dt_ini, dt_fim)
+            df_chunk = fetch_bcb_chunk(codigo_sgs, f"01/01/{ano_inicio}", f"31/12/{ano_fim}")
             if df_chunk is None:
-                logger.error(f"   -> Falha no bloco {ano_inicio}-{ano_fim} de {nome_indicador}.")
-                return pd.DataFrame()
+                logger.error(f"   -> Falha no bloco {ano_inicio}-{ano_fim}.")
+                return None
             chunks.append(df_chunk)
+        return pd.concat(chunks, ignore_index=True)
 
-        df = pd.concat(chunks, ignore_index=True)
 
+def tratar_serie(df: pd.DataFrame, codigo_sgs: str, nome_indicador: str) -> pd.DataFrame:
+    """Tipos, metadados e limpeza — igual para carga completa e incremental."""
     if df.empty:
-        logger.warning(f"   -> Série retornou vazia: {nome_indicador}")
         return pd.DataFrame()
+    df['data'] = pd.to_datetime(df['data'], format='%d/%m/%Y', errors='coerce')
+    if df['valor'].dtype == 'object':
+        df['valor'] = df['valor'].str.replace(',', '.')
+    df['valor'] = pd.to_numeric(df['valor'], errors='coerce')
 
-    # Tratamento e Padronização
-    try:
-        # Conversão de Tipos
-        if 'data' in df.columns:
-            df['data'] = pd.to_datetime(df['data'], format='%d/%m/%Y', errors='coerce')
-        
-        if 'valor' in df.columns:
-            if df['valor'].dtype == 'object':
-                df['valor'] = df['valor'].str.replace(',', '.')
-            df['valor'] = pd.to_numeric(df['valor'], errors='coerce')
+    df['codigo_sgs'] = codigo_sgs
+    df['nome_variavel'] = nome_indicador
+    df['fonte'] = 'Banco Central (SGS)'
+    df = tr.adicionar_metadados(df, fonte_dado='BCB - SGS')
 
-        # Metadados
-        df['codigo_sgs'] = codigo_sgs
-        df['nome_variavel'] = nome_indicador
-        df['fonte'] = 'Banco Central (SGS)'
-        df = tr.adicionar_metadados(df, fonte_dado='BCB - SGS')
-        
-        # Limpeza
-        df = df.dropna(subset=['data', 'valor']).drop_duplicates()
-        # A Meta Selic (432) vem projetada até a próxima reunião do Copom — corta no dia de hoje
-        df = df[df['data'] <= pd.Timestamp.today().normalize()]
-        df = tr.normalizar_colunas(df)
+    df = df.dropna(subset=['data', 'valor']).drop_duplicates()
+    # A Meta Selic (432) vem projetada até a próxima reunião do Copom — corta no dia de hoje
+    df = df[df['data'] <= pd.Timestamp.today().normalize()]
+    return tr.normalizar_colunas(df)
 
-        logger.info(f"   -> {len(df):,} obs. | {df['data'].min():%d/%m/%Y} a {df['data'].max():%d/%m/%Y}")
-        return df
-        
-    except Exception as e:
-        logger.error(f"Erro no tratamento de dados: {e}")
-        return pd.DataFrame()
 
-# ==============================================================================
-# 4. EXECUÇÃO PRINCIPAL
-# ==============================================================================
-def carregar_series_atuais(codigos: List[str]) -> pd.DataFrame:
-    """Lê do BigQuery as séries que falharam hoje, para não apagá-las no replace."""
-    lista = ", ".join(f"'{c}'" for c in codigos)
+def ultimas_datas() -> Optional[Dict[str, pd.Timestamp]]:
+    """Última data gravada de cada série. {} se a tabela não existe; None se a leitura falhar."""
+    from google.api_core.exceptions import NotFound
     sql = f"""
-        SELECT * FROM `{utils.PROJECT_ID}.{DATASET_ID}.{TABELA_ID}`
-        WHERE codigo_sgs IN ({lista})
+        SELECT codigo_sgs, MAX(data) AS ultima
+        FROM `{utils.PROJECT_ID}.{DATASET_ID}.{TABELA_ID}`
+        GROUP BY codigo_sgs
     """
-    return utils.get_bq_client().query(sql).to_dataframe()
+    try:
+        df = utils.get_bq_client().query(sql).to_dataframe()
+    except NotFound:
+        return {}
+    except Exception as e:
+        logger.warning(f"Não foi possível ler o estado atual da tabela ({e}).")
+        return None
+    return {c: pd.Timestamp(d) for c, d in zip(df['codigo_sgs'], df['ultima'])}
 
-def main() -> bool:
-    logger.info("Iniciando pipeline de extração Macroecômica (BCB)...")
 
-    dataframes_coletados: List[pd.DataFrame] = []
+# ==============================================================================
+# 5. EXECUÇÃO PRINCIPAL
+# ==============================================================================
+def main(completo: bool = False) -> bool:
+    logger.info("=" * 60)
+    logger.info(f"ETL SGS (BCB) | modo {'COMPLETO' if completo else 'incremental'}")
+    logger.info("=" * 60)
+
+    hoje = pd.Timestamp.today().normalize()
+    estado = ultimas_datas()
+    if estado is None:
+        logger.warning("Sem o estado atual, seguindo em modo completo.")
+        completo, estado = True, {}
+
+    novos: List[pd.DataFrame] = []
+    condicoes: List[str] = []
     falhas: List[str] = []
+    contagem = {'completa': 0, 'janela': 0, 'pular': 0}
 
     for codigo, nome in SERIES_SGS.items():
-        df_temp = processar_serie_bcb(codigo, nome)
-        if df_temp.empty:
+        ultima = estado.get(codigo)
+        acao, corte = planejar(codigo, ultima, hoje, completo)
+        contagem[acao] += 1
+        if acao == 'pular':
+            continue
+
+        logger.info(f"{nome} (SGS {codigo}) — {acao}"
+                    + (f" desde {corte:%d/%m/%Y}" if corte is not None else ""))
+        bruto = (baixar_serie_completa(codigo) if acao == 'completa'
+                 else fetch_bcb_chunk(codigo, f"{corte:%d/%m/%Y}", f"{hoje:%d/%m/%Y}"))
+        if bruto is None:
             falhas.append(codigo)
-        else:
-            dataframes_coletados.append(df_temp)
+            continue
+        df = tratar_serie(bruto, codigo, nome)
 
-    # Série que falhou hoje mantém a versão de ontem (o replace apagaria)
-    if falhas:
-        logger.warning(f"Séries com falha na coleta: {falhas} — mantendo a versão atual do BigQuery.")
-        try:
-            df_antigas = carregar_series_atuais(falhas)
-        except Exception as e:
-            logger.error(f"Não foi possível ler as séries antigas ({e}) — abortando carga para não perder dados.")
-            return False
-        faltando = set(falhas) - set(df_antigas['codigo_sgs'].unique())
-        if faltando:
-            logger.warning(f"Séries sem versão anterior no BigQuery: {sorted(faltando)}")
-        dataframes_coletados.append(df_antigas)
+        # Nada além do que já está gravado → não reescreve (exceto série parcial e modo completo)
+        novidade = ultima is None or (not df.empty and df['data'].max() > ultima)
+        if not (completo or codigo in SERIES_PARCIAIS or novidade):
+            logger.info("   -> sem dado novo.")
+            continue
+        if df.empty or (ultima is not None and df['data'].max() < ultima):
+            logger.error(f"   -> resposta incompleta (termina antes do já gravado) — série mantida.")
+            falhas.append(codigo)
+            continue
 
-    if not dataframes_coletados:
-        logger.error("Nenhum dado foi extraído. Verifique a disponibilidade da API.")
-        return False
+        logger.info(f"   -> {len(df):,} obs. | {df['data'].min():%d/%m/%Y} a {df['data'].max():%d/%m/%Y}")
+        novos.append(df)
+        condicoes.append(f"codigo_sgs = '{codigo}'" if acao == 'completa'
+                         else f"(codigo_sgs = '{codigo}' AND data >= DATETIME '{corte:%Y-%m-%d}')")
 
-    df_final = pd.concat(dataframes_coletados, ignore_index=True)
+    logger.info(f"Plano: {contagem['completa']} completa(s), {contagem['janela']} por janela, "
+                f"{contagem['pular']} sem consulta (nenhum dado novo possível).")
 
-    logger.info(f"Total de registros extraídos: {len(df_final)}")
-    logger.info(f"Iniciando carga no BigQuery: {DATASET_ID}.{TABELA_ID}")
-
-    sucesso = utils.subir_para_bigquery(
-        df=df_final,
-        dataset=DATASET_ID,
-        tabela=TABELA_ID,
-        if_exists='replace'
-    )
-
-    if sucesso:
-        logger.info("Pipeline concluído com sucesso." if not falhas else
-                    "Pipeline concluído — com séries mantidas da versão anterior.")
+    sucesso = True
+    if novos:
+        sucesso = utils.mesclar_incremento(pd.concat(novos, ignore_index=True), DATASET_ID, TABELA_ID,
+                                           " OR ".join(condicoes))
     else:
-        logger.error("Falha no upload para o BigQuery.")
+        logger.info("Nenhuma série com dado novo — tabela não foi alterada.")
+
+    if falhas:
+        logger.warning(f"Séries com falha (mantida a versão anterior): {falhas}")
+    logger.info("✅ ETL SGS concluído." if sucesso and not falhas else "❌ ETL SGS terminou com falhas.")
     return sucesso and not falhas
 
+
 if __name__ == "__main__":
-    sys.exit(0 if main() else 1)
+    parser = argparse.ArgumentParser(description="ETL SGS (Banco Central)")
+    parser.add_argument("--completo", action="store_true", help="Recoleta todas as séries inteiras.")
+    sys.exit(0 if main(completo=parser.parse_args().completo) else 1)

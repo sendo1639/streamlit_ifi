@@ -90,3 +90,82 @@ def subir_para_bigquery(df, dataset, tabela, if_exists='replace'):
             import streamlit as st
             st.error(erro_msg)
         return False
+
+
+# Tipos do esquema (API) → tipos do SQL padrão, para os CASTs da mescla
+_TIPOS_SQL = {'FLOAT': 'FLOAT64', 'INTEGER': 'INT64', 'BOOLEAN': 'BOOL'}
+
+
+def mesclar_incremento(df, dataset, tabela, condicao_substituir):
+    """
+    Carga incremental no BigQuery Sandbox (sem DML): substitui na tabela as
+    linhas que atendem a `condicao_substituir` (SQL) pelas linhas de `df`:
+
+        tabela = tabela WHERE NOT condição  UNION ALL  df
+
+    feito com CREATE OR REPLACE TABLE, numa instrução só (atômica). Recriar a
+    tabela também reinicia a expiração de 60 dias do Sandbox. Se a tabela não
+    existe, faz a carga inicial. Confere a contagem de linhas ao final.
+
+    `df` é gravado antes em `<tabela>_incremento` (apagada após o sucesso;
+    fica para diagnóstico se algo falhar).
+    """
+    from google.api_core.exceptions import NotFound
+
+    if df is None or df.empty:
+        logger.info(f"   {tabela}: nada novo para gravar.")
+        return True
+
+    client = get_bq_client()
+    final = f"{PROJECT_ID}.{dataset}.{tabela}"
+    try:
+        esquema = client.get_table(final).schema
+    except NotFound:
+        logger.info(f"   {tabela} não existe — carga inicial.")
+        return subir_para_bigquery(df, dataset, tabela, if_exists='replace')
+
+    nome_inc = f"{tabela}_incremento"
+    if not subir_para_bigquery(df, dataset, nome_inc, if_exists='replace'):
+        return False
+    inc = f"{PROJECT_ID}.{dataset}.{nome_inc}"
+
+    try:
+        colunas_inc = {c.name for c in client.get_table(inc).schema}
+        extras = colunas_inc - {c.name for c in esquema}
+        if extras:
+            logger.warning(f"   Colunas fora do esquema de {tabela}, ignoradas: {sorted(extras)}")
+
+        sel_final = ", ".join(f"`{c.name}`" for c in esquema)
+        sel_inc = ", ".join(
+            f"CAST({'`' + c.name + '`' if c.name in colunas_inc else 'NULL'} "
+            f"AS {_TIPOS_SQL.get(c.field_type, c.field_type)}) AS `{c.name}`"
+            for c in esquema
+        )
+        # IFNULL: sem ele, uma condição que dá NULL (ex.: comparação com coluna
+        # nula) faria NOT NULL = NULL e a linha sumiria da tabela.
+        substituir = f"IFNULL(({condicao_substituir}), FALSE)"
+
+        def contar(where=""):
+            return list(client.query(f"SELECT COUNT(*) AS n FROM `{final}` {where}").result())[0].n
+
+        n_antes, n_sai = contar(), contar(f"WHERE {substituir}")
+        client.query(f"""
+            CREATE OR REPLACE TABLE `{final}` AS
+            SELECT {sel_final} FROM `{final}` WHERE NOT {substituir}
+            UNION ALL
+            SELECT {sel_inc} FROM `{inc}`
+        """).result()
+        n_depois = contar()
+    except Exception as e:
+        logger.error(f"   ❌ Falha ao mesclar {tabela}: {e}")
+        return False
+
+    esperado = n_antes - n_sai + len(df)
+    if n_depois != esperado:
+        logger.critical(f"   ❌ {tabela}: {n_depois:,} linhas após a mescla, esperado {esperado:,}. "
+                        f"Incremento preservado em {nome_inc}.")
+        return False
+
+    client.delete_table(inc)
+    logger.info(f"   ✅ {tabela}: {n_sai:,} linha(s) substituída(s) por {len(df):,} → {n_depois:,} no total")
+    return True

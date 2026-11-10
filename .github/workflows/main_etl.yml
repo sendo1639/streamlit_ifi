@@ -13,6 +13,14 @@ on:
         options:
           - "false"
           - "true"
+      carga_completa:
+        description: "Recarga completa de SGS, PTAX e IBGE? (padrão: incremental; completa roda sozinha aos domingos)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 jobs:
   run-etl:
@@ -34,15 +42,33 @@ jobs:
           echo '${{ secrets.GOOGLE_APPLICATION_CREDENTIALS_JSON }}' > bq_key.json
           echo "GOOGLE_APPLICATION_CREDENTIALS=$GITHUB_WORKSPACE/bq_key.json" >> $GITHUB_ENV
 
-      
+      # ------------------------------------------------------------------
+      # Modo de carga de SGS, PTAX e IBGE (desde 25/09/2026):
+      #   - dias comuns: INCREMENTAL — só o que é novo (e o IBGE só baixa
+      #     uma tabela quando sai período novo);
+      #   - domingo (horário de Brasília) ou disparo manual com
+      #     carga_completa=true: COMPLETA — rede de segurança semanal que
+      #     recolhe revisões fora de divulgação e fecha qualquer lacuna.
+      # Focus e ANBIMA são sempre incrementais (não há revisão a recolher).
+      # ------------------------------------------------------------------
+      - name: Definir modo de carga
+        run: |
+          if [ "${{ github.event.inputs.carga_completa }}" == "true" ] || [ "$(TZ=America/Sao_Paulo date +%u)" == "7" ]; then
+            echo "MODO_CARGA=--completo" >> $GITHUB_ENV
+            echo "Modo de carga: COMPLETO"
+          else
+            echo "MODO_CARGA=" >> $GITHUB_ENV
+            echo "Modo de carga: incremental"
+          fi
+
       # Cada ETL tem if: always(): uma falha marca o run como falho (visível
       # no GitHub), mas não impede os ETLs seguintes de rodarem.
       - name: Manutenção - Renovação de Tabelas (evitar expiração Sandbox)
         run: python backend_etl/scripts/macro/renovar_tabelas_bigquery.py
 
-      - name: ETL 1 - Macroeconômico (BCB)
+      - name: ETL 1 - Macroeconômico (BCB/SGS)
         if: always()
-        run: python backend_etl/scripts/macro/etl_bcb.py
+        run: python backend_etl/scripts/macro/etl_bcb.py $MODO_CARGA
 
       - name: ETL 2 - Fiscal (RTN)
         if: always()
@@ -76,23 +102,32 @@ jobs:
           python backend_etl/scripts/macro/etl_anbima.py $FORCE_FLAG
 
       # ETLs 6 e 7 usam a API Olinda do BCB direto (sem python-bcb).
-      - name: ETL 6 - Câmbio PTAX (BCB, recarga completa)
+      - name: ETL 6 - Câmbio PTAX (BCB)
         if: always()
-        run: python backend_etl/scripts/macro/etl_ptax.py
+        run: python backend_etl/scripts/macro/etl_ptax.py $MODO_CARGA
 
       - name: ETL 7 - Expectativas Focus (BCB, incremental)
         if: always()
         run: python backend_etl/scripts/macro/etl_focus.py
 
       # SIDRA: IPCA, IPCA-15, INPC, PNAD, PIM, PMS, PMC, PIB trimestral.
-      # Domínio .gov.br — se o IBGE bloquear IP do GitHub, rodar localmente.
+      # PROVISÓRIO (10/11/2026): desde 22/10/2026 o IBGE não responde aos IPs
+      # do GitHub (toda requisição dá timeout; da rede do IFI responde em <1 s).
+      # Sem limite, o passo travava ~2h13 e o run falhava todo dia. Agora tem
+      # teto de 10 min e não derruba o run. Solução definitiva pendente: rodar
+      # etl_ibge.py fora do GitHub (máquina/rede do IFI).
       - name: ETL 8 - Indicadores IBGE (SIDRA)
         if: always()
-        run: python backend_etl/scripts/macro/etl_ibge.py
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python backend_etl/scripts/macro/etl_ibge.py $MODO_CARGA
 
       # Agenda de divulgações: API de calendário do IBGE + feeds .ics do BCB.
+      # Mesmo bloqueio do IBGE acima — provisório, não derruba o run.
       - name: ETL 9 - Calendário de divulgações (IBGE + BCB)
         if: always()
+        continue-on-error: true
+        timeout-minutes: 10
         run: python backend_etl/scripts/macro/etl_calendario.py
 
       - name: Remover credenciais

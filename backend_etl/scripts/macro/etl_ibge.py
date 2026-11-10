@@ -22,15 +22,27 @@ Convenção de data: `data` = 1º dia do ÚLTIMO mês coberto pelo período.
   - Trimestral 202602        → 2026-06-01 (2º trimestre de 2026)
 O código original do SIDRA fica em `periodo_codigo` e o rótulo em `periodo`.
 
-Carga: recarga completa a cada execução (replace). Se uma tabela falhar,
-as linhas dela da versão anterior do BigQuery são mantidas.
+Carga INCREMENTAL (desde 25/09/2026): uma tabela só é baixada quando o IBGE
+publicou período novo — e aí é baixada INTEIRA, porque a divulgação revisa
+o histórico (nos índices com ajuste sazonal da PIM/PMS/PMC e no PIB, a série
+toda). Para cada tabela:
+  1. se, pelo último período gravado, o período seguinte ainda não pode ter
+     saído (ex.: IPCA de setembro antes de outubro) → nem consulta a API;
+  2. senão, pergunta ao IBGE o último período publicado (1 requisição
+     pequena) e só baixa os valores se ele for mais novo que o gravado.
+Usa o próprio IBGE (e não o calendário) como sinal: divulgações às vezes são
+adiadas, e o ETL não fica dependente do etl_calendario.py.
+`--completo` baixa tudo (rede de segurança semanal no pipeline). Tabela que
+falha não é tocada. Gravação via utils.mesclar_incremento (sem DML).
 
 Como usar:
-    python etl_ibge.py
+    python etl_ibge.py              (incremental)
+    python etl_ibge.py --completo   (todas as tabelas)
 """
 
 import sys
 import time
+import argparse
 import logging
 from pathlib import Path
 from datetime import date
@@ -74,6 +86,10 @@ MAX_RETRIES = 3
 
 # Atraso máximo aceitável da última observação, por periodicidade (dias)
 ATRASO_MAXIMO = {'mensal': 120, 'trimestral móvel': 150, 'trimestral': 240}
+
+# Tabelas cujo período de referência é divulgado DENTRO do próprio mês
+# (IPCA-15 de setembro sai no fim de setembro). As demais: a partir do mês seguinte.
+DEFASAGEM_ZERO = {3065}
 
 # pesquisa | tabela | descrição curta | variáveis | classificação (id) ou None
 TABELAS = [
@@ -130,11 +146,15 @@ def fatias_de_periodos(periodos: list, n_por_periodo: int) -> list:
             for grupo in (periodos[i:i + tamanho] for i in range(0, len(periodos), tamanho))]
 
 
-def coletar_tabela(tabela: int, variaveis: list, classificacao) -> tuple:
+def consultar_periodos(tabela: int) -> list:
+    """Períodos publicados de uma tabela, em ordem (1 requisição pequena)."""
+    return sorted(p['id'] for p in get_json(URL_PERIODOS.format(t=tabela)))
+
+
+def coletar_tabela(tabela: int, variaveis: list, classificacao, periodos: list) -> tuple:
     """Retorna (DataFrame bruto, periodicidade) de uma tabela, fatiando por período."""
     meta = get_json(URL_METADADOS.format(t=tabela))
     periodicidade = meta['periodicidade']['frequencia']
-    periodos = sorted(p['id'] for p in get_json(URL_PERIODOS.format(t=tabela)))
 
     n_categorias = 1
     trecho_class = ""
@@ -206,55 +226,93 @@ def validar(df: pd.DataFrame, variaveis: list, periodicidade: str) -> list:
 
 
 # ==============================================================================
+# CARGA INCREMENTAL
+# ==============================================================================
+def estado_atual():
+    """{tabela: (último período gravado, periodicidade)}; {} se não existe; None se a leitura falhar."""
+    sql = f"""
+        SELECT tabela, MAX(periodo_codigo) AS ultimo, ANY_VALUE(periodicidade) AS periodicidade
+        FROM `{utils.PROJECT_ID}.{DATASET_ID}.{TABELA_ID}`
+        GROUP BY tabela
+    """
+    try:
+        df = utils.get_bq_client().query(sql).to_dataframe()
+    except NotFound:
+        return {}
+    except Exception as e:
+        logger.warning(f"Não foi possível ler o estado atual da tabela ({e}).")
+        return None
+    return {int(t): (u, p) for t, u, p in zip(df['tabela'], df['ultimo'], df['periodicidade'])}
+
+
+def periodo_seguinte_possivel(tabela: int, ultimo: str, periodicidade: str, hoje: pd.Timestamp) -> bool:
+    """
+    O período seguinte ao último gravado já pode ter sido divulgado? Ele
+    termina 1 mês (3, se trimestral) depois; só sai no mês seguinte ao fim
+    — ou no próprio mês, para as tabelas em DEFASAGEM_ZERO.
+    """
+    fim_seguinte = periodo_para_data(ultimo, periodicidade) + pd.DateOffset(
+        months=3 if periodicidade == 'trimestral' else 1)
+    mes_atual = hoje.to_period('M').to_timestamp()
+    defasagem = 0 if tabela in DEFASAGEM_ZERO else 1
+    return fim_seguinte <= mes_atual - pd.DateOffset(months=defasagem)
+
+
+# ==============================================================================
 # PONTO DE ENTRADA
 # ==============================================================================
-def carregar_tabelas_atuais(tabelas: list) -> pd.DataFrame:
-    """Lê do BigQuery as tabelas SIDRA que falharam hoje, para não apagá-las no replace."""
-    lista = ", ".join(str(t) for t in tabelas)
-    sql = f"SELECT * FROM `{utils.PROJECT_ID}.{DATASET_ID}.{TABELA_ID}` WHERE tabela IN ({lista})"
-    return utils.get_bq_client().query(sql).to_dataframe()
-
-
-def executar() -> bool:
+def executar(completo: bool = False) -> bool:
     logger.info("=" * 60)
-    logger.info("ETL IBGE — SIDRA")
+    logger.info(f"ETL IBGE — SIDRA | modo {'COMPLETO' if completo else 'incremental'}")
     logger.info("=" * 60)
 
-    coletados, falhas = [], []
+    hoje = pd.Timestamp(date.today())
+    estado = estado_atual()
+    if estado is None:
+        logger.warning("Sem o estado atual, seguindo em modo completo.")
+        completo, estado = True, {}
+
+    coletados, atualizadas, falhas = [], [], []
+    sem_consulta = sem_novidade = 0
     for pesquisa, tabela, descricao, variaveis, classificacao in TABELAS:
+        gravado = estado.get(tabela)
+        if not completo and gravado and not periodo_seguinte_possivel(tabela, *gravado, hoje):
+            sem_consulta += 1
+            continue
+
         logger.info(f"{pesquisa} {tabela} — {descricao}")
         try:
-            bruto, periodicidade = coletar_tabela(tabela, variaveis, classificacao)
+            periodos = consultar_periodos(tabela)
+            if not completo and gravado and periodos[-1] <= gravado[0]:
+                logger.info(f"  sem período novo (último: {gravado[0]}).")
+                sem_novidade += 1
+                continue
+            if gravado:
+                logger.info(f"  período novo: {gravado[0]} → {periodos[-1]}" if not completo else "  recarga completa")
+            bruto, periodicidade = coletar_tabela(tabela, variaveis, classificacao, periodos)
             df = padronizar(bruto, pesquisa, tabela, descricao, periodicidade)
             problemas = validar(df, variaveis, periodicidade)
         except Exception as e:
             problemas = [f"erro na coleta: {e}"]
 
         if problemas:
-            logger.error(f"  ❌ {tabela}: {'; '.join(problemas)}")
+            logger.error(f"  ❌ {tabela}: {'; '.join(problemas)} — mantida a versão anterior.")
             falhas.append(tabela)
             continue
         logger.info(f"  ✅ {len(df):,} linha(s) | {periodicidade} | "
                     f"{df['data'].min():%Y-%m} → {df['data'].max():%Y-%m}")
         coletados.append(df)
+        atualizadas.append(tabela)
 
-    if falhas:
-        logger.warning(f"Tabelas com falha: {falhas} — mantendo a versão atual do BigQuery.")
-        try:
-            coletados.append(carregar_tabelas_atuais(falhas))
-        except NotFound:
-            logger.warning(f"{TABELA_ID} ainda não existe (primeira carga) — seguindo sem as tabelas com falha.")
-        except Exception as e:
-            logger.error(f"Não foi possível ler a versão anterior ({e}) — abortando para não perder dados.")
-            return False
+    logger.info(f"Resumo: {len(atualizadas)} tabela(s) baixada(s), {sem_novidade} consultada(s) sem período novo, "
+                f"{sem_consulta} sem consulta (período novo ainda impossível), {len(falhas)} com falha.")
 
-    if not coletados:
-        logger.error("❌ Nada coletado.")
-        return False
-
-    df_final = pd.concat(coletados, ignore_index=True)
-    logger.info(f"Total: {len(df_final):,} linha(s) → {DATASET_ID}.{TABELA_ID}")
-    sucesso = utils.subir_para_bigquery(df_final, DATASET_ID, TABELA_ID, if_exists='replace')
+    sucesso = True
+    if coletados:
+        condicao = f"tabela IN ({', '.join(str(t) for t in atualizadas)})"
+        sucesso = utils.mesclar_incremento(pd.concat(coletados, ignore_index=True), DATASET_ID, TABELA_ID, condicao)
+    else:
+        logger.info("Nenhuma tabela com período novo — ibge_sidra não foi alterada.")
 
     logger.info("=" * 60)
     logger.info("✅ ETL IBGE concluído." if sucesso and not falhas else "❌ ETL IBGE terminou com falhas.")
@@ -263,4 +321,6 @@ def executar() -> bool:
 
 
 if __name__ == "__main__":
-    sys.exit(0 if executar() else 1)
+    parser = argparse.ArgumentParser(description="ETL IBGE — SIDRA")
+    parser.add_argument("--completo", action="store_true", help="Baixa todas as tabelas inteiras.")
+    sys.exit(0 if executar(completo=parser.parse_args().completo) else 1)

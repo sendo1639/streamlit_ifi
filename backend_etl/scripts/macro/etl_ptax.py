@@ -19,16 +19,20 @@ que o filtro antigo (.str.contains) deixava passar — 2 linhas por dia.
 Em 23/04/2025 o BCB publicou o Fechamento duas vezes (valores idênticos),
 por isso a deduplicação é por (moeda, data), mantendo o último horário.
 
-Carga: recarga completa a cada execução (volume pequeno, ~13 mil linhas
-na final) — idempotente, sem risco de duplicar ou deixar buraco.
+Carga INCREMENTAL (desde 25/09/2026): recoleta só os últimos JANELA_DIAS dias
+de cada moeda (1 requisição pequena por moeda, em vez de 26 anos) e substitui
+esse trecho na tabela final e na staging. A PTAX não é revisada. `--completo`
+baixa o histórico inteiro (rede de segurança semanal e primeira carga).
+Gravação via utils.mesclar_incremento (sem DML — Sandbox).
 
 Como usar:
-    python etl_ptax.py
-    ou no Spyder: %run etl_ptax.py
+    python etl_ptax.py              (incremental)
+    python etl_ptax.py --completo   (histórico inteiro)
 """
 
 import sys
 import time
+import argparse
 import logging
 from pathlib import Path
 from datetime import date
@@ -63,6 +67,7 @@ TABELA_FINAL = 'ptax_cotacoes'
 TABELA_STAGING = 'ptax_cotacoes_staging'
 MOEDAS = ['USD', 'EUR']
 DATA_INICIO_HISTORICO = date(2000, 1, 1)
+JANELA_DIAS = 10
 TIMEOUT = 180
 MAX_RETRIES = 3
 
@@ -167,42 +172,82 @@ def validar(df_final: pd.DataFrame) -> bool:
 # ==============================================================================
 # PONTO DE ENTRADA
 # ==============================================================================
-def executar() -> bool:
+def ultimas_datas():
+    """{moeda: última data gravada}; {} se a tabela não existe; None se a leitura falhar."""
+    from google.api_core.exceptions import NotFound
+    sql = f"SELECT moeda, MAX(data) AS ultima FROM `{utils.PROJECT_ID}.{DATASET_ID}.{TABELA_FINAL}` GROUP BY moeda"
+    try:
+        df = utils.get_bq_client().query(sql).to_dataframe()
+    except NotFound:
+        return {}
+    except Exception as e:
+        logger.warning(f"Não foi possível ler o estado atual da tabela ({e}).")
+        return None
+    return {m: pd.Timestamp(d) for m, d in zip(df['moeda'], df['ultima'])}
+
+
+def executar(completo: bool = False) -> bool:
     logger.info("=" * 60)
-    logger.info("ETL PTAX — Câmbio Institucional (BCB)")
+    logger.info(f"ETL PTAX — Câmbio Institucional (BCB) | modo {'COMPLETO' if completo else 'incremental'}")
     logger.info("=" * 60)
 
-    partes = []
+    hoje = date.today()
+    estado = ultimas_datas()
+    if estado is None:
+        logger.warning("Sem o estado atual, seguindo em modo completo.")
+        completo, estado = True, {}
+
+    partes, cortes = [], {}
     for moeda in MOEDAS:
-        df_moeda = coletar_moeda(moeda)
+        ultima = estado.get(moeda)
+        if completo or ultima is None:
+            df_moeda = coletar_moeda(moeda)
+            cortes[moeda] = None
+        else:
+            corte = (ultima - pd.Timedelta(days=JANELA_DIAS)).date()
+            logger.info(f"Coletando {moeda} desde {corte} (última gravada: {ultima:%Y-%m-%d})...")
+            try:
+                df_moeda = buscar_periodo(moeda, corte, hoje)
+            except Exception:
+                df_moeda = pd.DataFrame()
+            cortes[moeda] = corte
         if df_moeda.empty:
-            logger.error("❌ Coleta incompleta — nada foi gravado no BigQuery.")
+            logger.error(f"❌ {moeda}: coleta vazia ou com erro — nada foi gravado no BigQuery.")
             return False
         df_moeda['moeda'] = moeda
         partes.append(df_moeda)
 
     df_bruto = pd.concat(partes, ignore_index=True)
     df_bruto['dataHoraCotacao'] = pd.to_datetime(df_bruto['dataHoraCotacao'])
-    logger.info(f"Total bruto (todas as moedas e boletins): {len(df_bruto):,} linha(s)")
-
     df_final = filtrar_fechamento(df_bruto)
-    if not validar(df_final):
-        logger.error("❌ Validação falhou — nada foi gravado no BigQuery.")
-        return False
 
-    logger.info("Subindo staging (bruto, todos os boletins)...")
-    if not utils.subir_para_bigquery(df_bruto, DATASET_ID, TABELA_STAGING, if_exists='replace'):
-        return False
+    if completo or not estado:
+        if not validar(df_final):
+            logger.error("❌ Validação falhou — nada foi gravado no BigQuery.")
+            return False
+    else:
+        for moeda in MOEDAS:
+            d = df_final[df_final['moeda'] == moeda]
+            if d.empty or d['data'].max() < estado[moeda]:
+                logger.error(f"❌ {moeda}: resposta termina antes do já gravado — nada foi gravado.")
+                return False
+        if all(df_final[df_final['moeda'] == m]['data'].max() <= estado[m] for m in MOEDAS):
+            logger.info("Nenhuma cotação nova — tabelas não foram alteradas.")
+            return True
 
-    logger.info(f"Subindo final (só Fechamento): {len(df_final):,} linha(s)...")
-    if not utils.subir_para_bigquery(df_final, DATASET_ID, TABELA_FINAL, if_exists='replace'):
-        return False
+    def condicao(coluna: str) -> str:
+        return " OR ".join(f"moeda = '{m}'" if c is None else f"(moeda = '{m}' AND {coluna} >= DATETIME '{c}')"
+                           for m, c in cortes.items())
 
-    logger.info("=" * 60)
-    logger.info(f"✅ ETL PTAX concluído — {len(df_final):,} linha(s) na tabela final")
-    logger.info("=" * 60)
-    return True
+    logger.info(f"Final (só Fechamento): {len(df_final):,} linha(s) | staging (todos os boletins): {len(df_bruto):,}")
+    ok = (utils.mesclar_incremento(df_final, DATASET_ID, TABELA_FINAL, condicao('data'))
+          and utils.mesclar_incremento(df_bruto, DATASET_ID, TABELA_STAGING, condicao('dataHoraCotacao')))
+
+    logger.info("✅ ETL PTAX concluído." if ok else "❌ ETL PTAX terminou com falhas.")
+    return ok
 
 
 if __name__ == "__main__":
-    sys.exit(0 if executar() else 1)
+    parser = argparse.ArgumentParser(description="ETL PTAX (BCB)")
+    parser.add_argument("--completo", action="store_true", help="Baixa o histórico inteiro.")
+    sys.exit(0 if executar(completo=parser.parse_args().completo) else 1)

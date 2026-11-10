@@ -98,11 +98,11 @@ decodifica `+` como espaço** — URLs de `$filter` montadas à mão com `%20`.
 
 | Fonte | Tabela(s) | Status (validado em 24/09/2026) |
 |---|---|---|
-| SGS (BCB) | `banco_central_sgs` | ✅ `etl_bcb.py` diário, replace. Agora com retry por bloco, série que falha mantém a versão anterior (antes sumia em silêncio — a Meta Selic tinha perdido 1999), corte de datas futuras (a 432 vinha projetada até o próximo Copom) |
+| SGS (BCB) | `banco_central_sgs` | ✅ `etl_bcb.py` diário, incremental (ver seção Carga incremental). Retry por bloco, série que falha mantém a versão anterior (antes sumia em silêncio — a Meta Selic tinha perdido 1999), corte de datas futuras (a 432 vinha projetada até o próximo Copom) |
 | Focus (BCB) | `focus_expectativas_anuais`, `_mensais`, `focus_inflacao_12meses` | ✅ `etl_focus.py` diário, **incremental**: recoleta as 2 últimas semanas e mescla via `CREATE OR REPLACE TABLE` (staging guarda só a coleta do dia). `--completo` recarrega tudo. Idempotente (2ª execução = +0); valores do PDF 17/07 preservados. Estava parado em 17/07 |
-| PTAX (BCB) | `ptax_cotacoes` (+ `_staging` com todos os boletins) | ✅ **Bug resolvido** — era o python-bcb (ver acima), não janela nem MM/DD. `etl_ptax.py` diário, recarga completa (USD/EUR desde 2000, 1 chamada por moeda). Só boletim `Fechamento` exato, 1 linha por (moeda, data). Bate 100% com SGS 1 em 6.714 dias |
+| PTAX (BCB) | `ptax_cotacoes` (+ `_staging` com todos os boletins) | ✅ **Bug resolvido** — era o python-bcb (ver acima), não janela nem MM/DD. `etl_ptax.py` diário, incremental — últimos 10 dias; completo aos domingos (USD/EUR desde 2000, 1 chamada por moeda). Só boletim `Fechamento` exato, 1 linha por (moeda, data). Bate 100% com SGS 1 em 6.714 dias |
 | ANBIMA (ETTJ) | `anbima_ettj` | ✅ diário, append incremental, 48 dias úteis contínuos desde 17/07/2026. `anbima_ettj_staging` guarda 25–29/mai (resto do que expirou) |
-| IBGE (SIDRA) | `ibge_sidra` (formato longo, ~222 mil linhas) | ✅ `etl_ibge.py` diário, recarga completa; tabela que falha mantém a versão anterior. API direta (sem `sidrapy` — ele não trata o limite de **50 mil valores por consulta**; o ETL fatia por período). 18 tabelas, códigos validados nos metadados: IPCA 1737 (geral desde 1979) e 7060 (457 aberturas desde 2020, com pesos), IPCA-15 3065, INPC 1736, PNAD mensal 6381/6441/8513/6318/6390/6392 (desocupação, subutilização, informalidade, população, rendimento e massa), PIM 8888, PMS 5906, PMC 8880/8881 (base 2022=100), PIB 1620/1621/5932/1846. Conferido: IPCA bate 100% com SGS 433/13522; pesos dos grupos somam 100 |
+| IBGE (SIDRA) | `ibge_sidra` (formato longo, ~222 mil linhas) | ✅ `etl_ibge.py` diário, incremental — só baixa tabela com período novo (ver seção Carga incremental); tabela que falha mantém a versão anterior. API direta (sem `sidrapy` — ele não trata o limite de **50 mil valores por consulta**; o ETL fatia por período). 18 tabelas, códigos validados nos metadados: IPCA 1737 (geral desde 1979) e 7060 (457 aberturas desde 2020, com pesos), IPCA-15 3065, INPC 1736, PNAD mensal 6381/6441/8513/6318/6390/6392 (desocupação, subutilização, informalidade, população, rendimento e massa), PIM 8888, PMS 5906, PMC 8880/8881 (base 2022=100), PIB 1620/1621/5932/1846. Conferido: IPCA bate 100% com SGS 433/13522; pesos dos grupos somam 100 |
 
 | Calendário | `calendario_divulgacoes` (~310 eventos) | ✅ `etl_calendario.py` diário, recarga completa, janela −400/+460 dias. **IBGE**: API `servicodados.ibge.gov.br/api/v3/calendario` (hora vem em UTC — convertida para Brasília; o IBGE só publica a agenda ~4 meses à frente). **BCB**: feeds iCalendar oficiais `bcb.gov.br/api/exportarics/sitebcb/agendaics?lista=...` (lista em `bcb.gov.br/acessoinformacao/calendariobc_ics`): Copom (reuniões até dez/2027, agrupadas em 1 evento no dia da decisão; atas), Focus, estatísticas fiscais, setor externo, crédito, macroeconômicas. Coluna `dado_no_monitor` liga o evento à tabela do BigQuery |
 
@@ -160,14 +160,45 @@ pré-existente, independe da página.
 Teste: `streamlit.testing.v1.AppTest` com o Python da rede; trocar aba via
 `at.session_state["abas_macro"] = "🇧🇷 IBGE"` (sub-abas: `abas_bcb`, `abas_ibge`).
 
-1º run do Actions com o código novo (25/09/2026): SGS gravou as 33 séries (BCB
-acessível do GitHub). Revelou que o fracionado começava em 1995 e perdia
-1990–1994 do PIB mensal quando o download completo falhava — corrigido
-(séries diárias seguem começando em 1995 de propósito: pré-Real).
+1º run do Actions com o código novo (25/09/2026): **todos os passos gravaram**
+— SGS, PTAX, Focus, ANBIMA, IBGE (já com o IPCA-15 do dia) e calendário. BCB
+(api e Olinda) e IBGE (SIDRA e calendário) aceitam o IP do GitHub. O run revelou
+que o fracionado do SGS começava em 1995 e perdia 1990–1994 do PIB mensal quando
+o download completo falhava — corrigido (séries diárias seguem começando em
+1995 de propósito: pré-Real).
 
-**Pendente:** confirmar no 1º run do GitHub Actions que Olinda (BCB) e
-SIDRA (IBGE) não bloqueiam IP de datacenter; **reescrever
-`01_Macroeconomia.py`** — o `query_engine.py` ainda não lê Focus, PTAX nem IBGE.
+### Carga incremental (desde 25/09/2026)
+
+Objetivo: menos requisições às APIs e execução mais rápida, SEM perder revisões.
+Regra geral: dado não revisado → só o trecho novo; dado revisado → série/tabela
+inteira, mas só quando sai período novo; domingo → carga completa de tudo.
+
+| ETL | Dia comum | Domingo / `--completo` |
+|---|---|---|
+| `etl_bcb.py` (SGS) | diárias: últimos 30 dias; mensais não revisadas: últimos 3 meses; revisadas (IBC-Br, crédito, PIB mensal): inteiras — em ambos os casos só se um mês novo já pode ter saído, senão nem consulta; 4390 (mês parcial): todo dia | todas inteiras |
+| `etl_ibge.py` | pula a tabela se o período seguinte ainda é impossível; senão pergunta ao IBGE o último período (1 req.) e só baixa a tabela INTEIRA se houver período novo | todas as 19 |
+| `etl_ptax.py` | últimos 10 dias por moeda | histórico desde 2000 |
+| `etl_focus.py` / `etl_anbima.py` | já eram incrementais (sem revisão) | idem |
+
+- Gravação: `utils.mesclar_incremento(df, dataset, tabela, condição)` —
+  `CREATE OR REPLACE TABLE t AS SELECT * FROM t WHERE NOT IFNULL(cond, FALSE)
+  UNION ALL incremento` (sem DML; atômico; confere contagem; **reinicia a
+  expiração de 60 dias**). O `IFNULL` é essencial: sem ele, condição NULL
+  apagaria linhas. Série/tabela que falha simplesmente não é tocada.
+- "Período seguinte possível": mensal só a partir do mês seguinte ao fim do
+  período (exceções com defasagem zero: IPCA-15 no IBGE, IGP-M no SGS).
+- IBGE usa o próprio IBGE (endpoint /periodos) como sinal, não o calendário:
+  divulgações podem ser adiadas e o ETL não depende do etl_calendario.py.
+- Medido em 25/09: SGS 12 requisições/34 s (antes ~55/4 min); IBGE 11
+  requisições pequenas/8 s sem período novo (antes ~60/1 min); PTAX 2/2 s.
+- `.yml`: passo "Definir modo de carga" → `$MODO_CARGA` = `--completo` aos
+  domingos (horário de Brasília) ou no disparo manual com `carga_completa=true`.
+
+**Pendente:** desde 22/10/2026 o IBGE (SIDRA e calendário) não responde aos IPs
+do GitHub Actions — todo request dá timeout; da rede do IFI responde em <1 s.
+Provisório (10/11/2026): ETL 8 e 9 com `continue-on-error` + `timeout-minutes: 10`
+no `.yml` (o run não falha mais por eles). `ibge_sidra` e `calendario_divulgacoes`
+ficam parados até rodar `etl_ibge.py` / `etl_calendario.py` fora do GitHub.
 Os `explorar_*.py` em `frontend_dashboard/pages/` são scripts de teste que
 aparecem como páginas no menu — tirar de lá.
 
