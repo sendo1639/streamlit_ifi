@@ -82,6 +82,291 @@ renovador as protege daí em diante).
 - Bugs de dado já corrigidos: duplicação ENBPar (grupo vs. individual,
   inflava ~27x), case-sensitivity do GRUPO NAV BRASIL, código AFAC
   errado (330019000 → 330031000 corrigido).
+- **Bug aberto (10/11/2026) — Passivo Total**: a rubrica antiga 299999 é
+  Passivo + PL (= Ativo Total); a nova 120000000 é só o passivo exigível.
+  Efeitos: `Endividamento_pct` do `exportar_serie_sustentabilidade.py` dá
+  100% para toda empresa em 2008–2024; gráfico "Passivo/Ativo" da
+  `04_Estatais.py` (empresas com PL negativo) fica travado em 100%.
+  Correção provável no histórico: 299999 − 250000 (validar antes).
+  **Validado em 01/12/2026**: 299999 = 210000 + 220000 + 250000 em todas as
+  empresas e anos (2008–2024); o passivo exigível é PC + PNC. Corrigido na
+  série nova (`indicadores_estatais.py`); o exportador antigo e a página 04
+  continuam com o bug.
+- Por que as bases são separadas: o SIEST trocou o plano de contas em 2025
+  (6 → 9 dígitos), sem ano em comum entre os dois planos. Juntar por
+  rubrica não faz sentido; juntar por INDICADOR sim — testado: as 18
+  contas-chave emendam 2024→2025 (exceto o Passivo Total acima).
+
+### Leitor de demonstrativos das empresas (desde 10/11/2026)
+
+Objetivo: atualizar as estatais pelos PDFs que as próprias empresas
+publicam (a SEST demora meses). Código em
+`backend_etl/scripts/estatais/demonstrativos/`:
+- `leitor.py` — PDF → todas as linhas de Balanço/DRE/DFC/DVA (nome da conta,
+  nota, valor de todas as colunas; coluna de referência = saldo no fim do
+  trimestre / acumulado no ano, mesmo critério da transcrição manual).
+  Genérico, sem regra por layout; particularidades iriam em
+  `config_empresas.json`. Usa `pdfplumber` (posição de cada palavra) — está
+  no Python do usuário (`AppData\...\Python313`), **não** no Python da rede.
+- `avaliar_gabarito.py` — compara com a transcrição manual 2022–2024
+  (`Dados\Desenvolvimento\EmpresasEstatais\(em desenvolvimento) empresas_estatais_trimestral.xlsx`).
+- `comparar_siest.py` — compara 5 contas-chave com o SIEST do mesmo trimestre.
+- PDFs: `Dados\Desenvolvimento\EmpresasEstatais\contas_contábeis_pdf\<grupo>\<empresa>\<ano>\Ntri_ano.pdf`.
+
+Resultados do teste (ECT, INFRAERO, SERPRO, CDRJ): 3.981 de 3.984 valores
+da transcrição manual encontrados (os 3 restantes são erros de sinal na
+planilha manual, conferidos no PDF); 2025: 58 de 58 contas-chave
+comparáveis iguais ao SIEST (57 exatas, CDRJ 2T25 lucro 733,5 vs 730,3 mi).
+Precisam de OCR: ABGF 2022–24, CDP, EMGEPRON (páginas escaneadas), INFRAERO
+2T25, PPSA anual 2024/3T25, APS 1T23. PETROBRAS 2024+ é PDF com criptografia
+AES (pdfplumber abre; também está na CVM).
+
+2ª rodada (11/11/2026), todas as 27 empresas da transcrição manual:
+**23.976 de 26.386 valores (90,9%)**; as 23 não usadas no ajuste inicial
+foram de 53% → 89,3% (90,3% sem a CDP, que é escaneada); 4 iniciais 99,9%;
+nenhuma regressão. 100%: BB, BNDES, CDC, Ceasaminas, ECT, Finep, Hemobrás,
+Serpro; Petrobras 99,5%. Abaixo de 85%: CDP (OCR), APS 35%, Codern 62%,
+CMB 80%, PPSA 80%, Dataprev 80%.
+Convenções aprendidas da transcrição manual (o leitor segue): visão
+CONSOLIDADA quando há Controladora|Consolidado (configurável por empresa
+em `config_empresas.json`, chave `"visao"`); acumulado do ano.
+Escolha do bloco: só blocos ≤ 4 páginas concorrem (tabelas das notas são
+longas); entre blocos parecidos, o consolidado; senão o PRIMEIRO.
+Erros achados na planilha manual (conferidos no PDF): sinais trocados em
+linhas juntadas (Infraero, CDRJ); ENBPar 3T2024 receita líquida copiada da
+coluna de 2023 (PDF: 3.773.061; planilha: 3.579.855).
+
+3ª rodada (11–12/11/2026): **25.446 de 26.386 (96,4%)**; 23 empresas
+89,3% → 95,8%; 4 iniciais 99,9%; pares nome+valor 21.493 → 23.410;
+nenhuma regressão. APS 35→84%, Codern 62→87%, PPSA 80→99%, Dataprev
+80→99,8%, Emgea 90→99%, NAV 90→99,8%, Caixa 94→100%, CMB 80→86%.
+O que entrou no leitor (tudo genérico): página com tabela girada 90°
+(Codern 1T2022); camada de OCR invisível ("GlyphLessFont") sobreposta ao
+texto real — sai; se o texto real for ilegível (fonte sem mapeamento,
+"(cid:N)"), fica só ela (CMB 2T2023); pontos-guia que atravessam números
+("2....3..4..2" — APS); subtítulo com datas ("findos em 31/03/2022 e
+31/03/2021") não é cabeçalho; ano sobre grupo de colunas sem data ("2023"
+sobre "2º trimestre | Acumulado" — Emgea, Petrobras); faixas de meses
+("Abr-Jun", "Jan-Jun"); "até 30/09/2022 até 30/09/2021" não é faixa (NAV);
+demonstrativo de coluna única sem cabeçalho (ENBPar 1T2022, alerta);
+rótulos Consolidado/Controladora espaçados ("co nso lidado" — Caixa);
+título letra a letra (NAV); Balanço lado a lado com 1 data por lado e
+divisão onde começam os nomes do lado direito; dois números na mesma
+coluna: fica o mais alinhado (coluna "%" da Dataprev); milhar partido por
+OCR ("(45 650)").
+`avaliar_gabarito.py` agora aceita planilha em REAIS com PDF em milhares
+(Codern 2022, Ceagesp 1T2022): coluna `escala_gabarito`.
+Dos 940 valores que faltam: 645 em PDF escaneado/sem texto legível (CDP
+2022, APS 1T2023, CMB 3T2023, ABGF 2T2022, BASA 2T2022 com OCR ruim, 2
+da NAV 3T2024); 75 Codern 1T2024 (o arquivo `1tri_2024.pdf` é o
+**anual de 31/12/2024** — trocado na pasta); 118 erro/convenção na
+planilha; 27 BASA 1T2024 (PDF é o formulário ITR resumido da CVM; a
+planilha veio das DFs completas); só 75 (0,3%) são casos do leitor.
+Mais erros/convenções da planilha manual: ENBPar 3T2024 DRE inteira é a
+coluna de 2023; ENBPar 3T2022 "DRE" contém linhas do passivo e 3T2023
+"Balanço" contém linhas da DFC; CMB e PPSA 2T2022 DRE usaram o trimestre
+isolado (não o acumulado); Codern 1T2022 Balanço com ativo em reais e
+passivo em milhares.
+Precisam de OCR (acrescentar): CMB 2T e 3T2023 (2T tem camada de OCR da
+empresa e já é lida; 3T não), ABGF 2T2022.
+
+### Coleta dos PDFs (desde 12/11/2026)
+
+`backend_etl/scripts/estatais/demonstrativos/fontes.py` (catálogo: onde e
+como cada empresa publica) + `coletar.py` (coletor). Fonte dos endereços:
+planilha do usuário `EmpresasEstatais\empreas_independentes_dados_cadastrais.xlsx`
+(coluna "transparencia /financeiro" tem hyperlinks). Roda LOCAL.
+Estratégias (27 de 28 automáticas):
+
+- `wordpress` (API `/wp-json/wp/v2/media`, título + data de envio): Hemobrás,
+  PPSA (busca "trim"/"book"), NAV (busca também "Demonstrações Financeiras" —
+  o anual é "Demonstrações Financeiras Anuais NAV Brasil AAAA"; exclui ALADA,
+  a subsidiária), APS (PENDENTE: em 13/11/2026 o site voltou, mas a mídia do
+  WordPress não tem DFs desde 2025 e a "Central de resultados" dá erro 500 —
+  as DFs devem estar lá; reavaliar).
+- `pagina` (HTML; '{ano}' na URL = uma página por ano; cada link é lido com
+  o texto, o rótulo ao lado, o título da seção e o "Exercício de AAAA" acima):
+  ABGF, Emgea (2 páginas: trimestrais e anuais), CDC (Wix), Codern
+  (`/p/demonstrativos-financeiros-{ano}`; tem resumos mensais; prefere o
+  relatório do auditor, que traz BP+DRE+DFC+DMPL+notas — o PDF "Demonstrações
+  Contábeis" é irregular, às vezes só BP e DRE; 4T2025 só em xlsx/docx),
+  Correios (anual = "Demonstrações Contábeis de AAAA", sem trimestre), Serpro
+  (`demonstracoes-financeiras/{ano}` + `contas-anuais/{ano}` para o anual),
+  CDRJ (`detalhamento-{ano}`; arquivos "Balanço.pdf", trimestre no título da
+  seção), Codevasf (gov.br `/{ano}`), ENBPar (`informacoes-financeiras-{ano}`;
+  links do SharePoint baixados como convidado), Dataprev (`contas-anuais-{ano}`,
+  precisa TLS antigo), CMB (casadamoeda.gov.br), Codeba (codeba.gov.br),
+  Ceasaminas, Finep (legacy.finep.gov.br: índice `?start=N` → artigo por ano;
+  o de 2026 traz o anual de dez/2025), Emgepron (emgepron.gov.br
+  `infofintri{ano}` — o domínio marinha.mil.br tem Cloudflare; um PDF por
+  demonstrativo → o coletor junta), Infraero (página, não a API: a API traz
+  as versões substituídas).
+- `sharepoint`: Ceagesp (OneDrive público; o WordPress do site parou em 2019).
+- `mziq` (api.mziq.com, já dá ano e trimestre): Caixa
+  (`central-brgaap-demonstracoes-contabeis` — a série da pasta é BrGaap),
+  BNDES (`demonstracoes-financeiras-ifrs` — a série da pasta e da planilha
+  manual é o consolidado em IFRS; página ri.bndes.gov.br/.../central-de-resultados/bndes/).
+- `cvm` (ITR/DFP, sem PDF; grava `cvm_{tri}tri_{ano}.csv` com todas as
+  linhas da última versão): BB, BNB (o site só tem semestrais; a CVM tem
+  todos), BASA, Petrobras.
+- `manual` (`links_manuais.csv` na pasta dos PDFs: empresa;ano;tri;url;obs):
+  CDP ("Portal em Atualização" em 11/2026; era WordPress).
+
+Regras do coletor: período por data de fim de trimestre > "1º trimestre/1T26/
+1Q2026/1ª ITR" > mês por extenso ("junho-26"); entre vários PDFs do mesmo
+trimestre perde o parecer do auditor, as notas soltas e o "editável"; o mais
+recente vence. Nunca sobrescreve: conteúdo diferente vira `_v2` (é como as
+reapresentações aparecem — ex.: Infraero publicou o 1T2026 três vezes).
+`manifesto_coleta.csv` (na pasta dos PDFs) guarda url, data, sha256; a
+coleta seguinte não baixa o que não mudou. Modos: `--simular`, `--conferir`
+(baixa e compara com o que existe, sem gravar). Nomes do anual na pasta são
+irregulares (anual_AAAA, 4tri_AAAA na Infraero, demonstrações_financeiras_4tri
+na Codevasf); o coletor grava `anual_{ano}.pdf` e reconhece `4tri_{ano}.pdf`.
+Central de Balanços (Serpro) só tem ANUAIS — reserva para o 4º tri.
+Arquivo diferente só vira `_v2` se os NÚMEROS mudarem (multiconjunto de
+valores 1.234.567 no texto); nova capa/assinatura = "mesmos números". Empate
+sem data na fonte → vence a data interna do PDF mais recente. Avisa PDF sem
+texto (<30% das páginas) = precisa OCR. Descarta período ainda não encerrado
+ou publicado antes do fim do período (nome errado na fonte — ex.: RAI do
+anual 2025 da NAV chamado "Anuais 2026").
+Validação (`--conferir`, 2025, 12/11/2026): 37 trimestres idênticos byte a
+byte ao baixado à mão, 3 "mesmos números" (Dataprev 1T/2T republicados,
+anual Infraero com capas em imagem), 12 diferentes — todos explicados:
+reapresentações reais (Serpro 2T/3T2025 republicados com o mesmo nome e
+valores revistos; Finep 1T/2T2025 republicados em 2026 com 3 valores
+revistos; Infraero 1T2026), arquivo melhor no site (Infraero 2T2025 — o da
+pasta quase sem texto), e erros/mistura na pasta: BNDES `2tri_2025.pdf` é
+cópia do 1T; BNDES 3T2025 está em BRGAAP e Caixa 1T2025 em IFRS (resto da
+série no outro padrão); Codern 2T/3T2025 da pasta são o relatório do
+auditor com as DFs, o 1T2025 é o "Resumo Contábil" que o site rotula como
+demonstrações (depois, o catálogo passou a preferir o relatório do auditor
+da Codern, que é o que a pasta tem no 2T/3T).
+Outras regras: notas soltas perdem quando a descrição COMEÇA por "Notas
+Explicativas" ("Notas Explicativas - Demonstrações Financeiras da Codevasf");
+arquivo idêntico já salvo à mão com outro nome na pasta do ano = "já tinha".
+
+Coleta real (13/11/2026, 2025–2026): 66 PDFs novos + 24 CSVs da CVM;
+11 `_v2` (BNDES 2T/3T2025, Caixa 1T2025, Codern 1T2025, Finep 1T/2T2025,
+Infraero 1T/2T2025 e 1T2026, Serpro 2T/3T2025) — na leitura, vale a MAIOR
+versão; os originais errados da pasta (ex. BNDES `2tri_2025.pdf`) ficaram
+para o usuário apagar. Sem texto (OCR): Emgepron (todos), PPSA 3T2025,
+1T/2T2026 (só as páginas do auditor têm texto), CMB anual 2025. Hemobrás
+publica o anual 2x (Exercício 2025 = `anual_2025.pdf`; "4º Trimestre" =
+`4tri_2025.pdf` da pasta; mesmos valores). Faltam: APS (site), CDP (manual),
+Codern 4T2025 (só xlsx/docx), Emgepron anual 2025 (não está na página
+`infofintri`). A rodada seguinte só baixa o que mudou (manifesto).
+
+Dependentes do Tesouro (13/11/2026): as 17 do SIEST
+(`data/processed/sest-identificacao-empresas-ativas.csv`, coluna
+`dependencia`) entraram no catálogo com `grupo: "Dependentes"` (pasta
+`contas_contábeis_pdf/Dependentes/<sigla>/`), coletadas de 2022 a 2026.
+Fontes: CBTU (estratégia nova `govbr` — API `++api++/@search` do gov.br
+novo, lista todos os arquivos da pasta com o caminho ano/trimestre), Trensurb,
+CONAB (gov.br antigo, links `/view`), EBC (prefere a versão "-ocr"), NUCLEP,
+Infra S.A. (pasta `INFRA SA`), GHC (pasta `CONCEIÇÃO`; período no nome
+`DemonstracoesContabeis2025-3`), HCPA, IMBEL, CEITEC (botões onclick; um PDF
+por demonstrativo → junta), CPRM (site do SGB: ano → trimestre), Embrapa
+(repositório Infoteca/DSpace: a busca dá 403, a navegação por título
+funciona), EPE (.zip por trimestre com PDF+xlsx+docx+parecer — o coletor
+abre o zip), Telebras (CVM), Codevasf. Pendentes: Ebserh (gov.br/hubrasil
+dava 503), Amazul (site fora do ar — `manual`), IMBEL com links quebrados no
+próprio site (404 em 9 trimestres). Resultado: ~210 arquivos; sem texto
+(OCR): CBTU anual 2024, CONAB 2T/3T/anual 2024 e 3T2025, EBC 3T2025 e
+anual 2022, EPE 1T2025 (o zip tem xlsx/docx), HCPA 1T/2T2022, NUCLEP anual
+2022, CEITEC 1T2022/1T2024. Teste de regressão: as escolhas das não
+dependentes (2025–2026) continuaram idênticas às URLs do manifesto.
+
+Rodada incremental (16/11/2026): 3T2026 de BB, BNB, Petrobras, Telebras (CVM),
+ECT e Emgea; Codeba anual 2025 (`anual_sem_trimestre`); GHC 2022–2024 (12
+períodos — o site tem os anos antigos com outros padrões de nome; `regex_periodo`
+agora aceita lista e padrão sem grupo `tri` = anual). Primeiro uso de
+`links_manuais.csv` (na raiz da pasta dos PDFs): GHC anual 2022 e 2T2023 (nomes
+"2021_2022"/"2022_2023" ambíguos; o 2T2023 é escaneado). Lacunas que a empresa
+não publicou (conferido no site e na web): CBTU 1T–3T2023 e 2T2026; CDC, CDRJ,
+Ceasaminas, ENBPar 1T/2T2026; CEAGESP, EBC, NUCLEP, Trensurb 2T2026; Emgepron
+anual 2025 e 2T2026; Embrapa 2022–2023. Só em formato editável: CEITEC 2026
+(CSV por demonstrativo, sem PDF), CPRM 1T2022 (.odt), Codern anual 2025
+(xlsx/docx). Ebserh: site dava 502 de novo (depois, em 16/11 15h12, 10
+arquivos entraram numa rodada fora da sessão: 2022–1T2026).
+
+### Mapeamento para contas-chave (desde 17/11/2026)
+
+`mapear.py` (linhas do leitor → 43 contas-chave em R$ mil, cada uma com o
+código SIEST de 9 dígitos) + `validar_siest.py` (teste automático contra a
+planilha do SIEST 2025, `data/processed/Dados_contabeis_2025_extracao_02.06.26.xlsx`,
+aba Base: 1T–4T2025, todas as 17 dependentes e as não dependentes). Contas:
+Balanço (AT, AC, Disp, Clientes, Estoques, ANC, Imob, Intang, PC, Fornec,
+dívida CP/LP, PNC, PT, PL, capital social, lucros acumulados), DRE (RB, RL,
+CMV, LB, LARF, resultado financeiro, RF, DF, Subv, LAIR, IR, LLE), DFC (FCO,
+D&A, capex, FCI, dividendos+JCP, aportes/AFAC, FCF, caixa final), DVA (VA,
+pessoal, impostos, capital de terceiros, capital próprio). Regras por nome
+DENTRO da seção (ativo/passivo/PL × circulante/não circulante; DFC
+operacional/investimento/financiamento; distribuição da DVA).
+Convenções do SIEST (conferidas nos números de 2025):
+- FCO_PDF = FCO_SIEST + subvenção (exato em Embrapa, CPRM, NUCLEP, CEITEC,
+  Trensurb, Codevasf) — o SIEST põe a subvenção no financiamento; se a DFC
+  da empresa já a põe lá (CPRM 2T/3T), não desconta. FCF_SIEST = FCF + subv.
+  (É a nota da Tabela 5 do RAF 114: FCO SEST + subvenção = FCO do balanço.)
+- Subvenção fora da RL e do LARF; LARF = LAIR − resultado financeiro −
+  subvenção (pega o que a empresa põe abaixo do financeiro: ganhos/perdas de
+  capital da Codevasf, bens da União da Infraero).
+- "Receitas financeiras" do PDF = RF + variações monetárias ativas do SIEST
+  (250101000 + 250107010; 71 de 96 batem só assim); idem despesas.
+- IR do SIEST = corrente + diferido; dependente sem tributo: LAIR = LLE.
+- DVA: VA = pessoal + impostos + cap. terceiros + cap. próprio (342/347);
+  cap. próprio = lucro líquido (336/347) — usados para preencher o grupo que falta.
+- Passivo exigível = PC + PNC ("total do passivo" das empresas inclui o PL).
+- Série dos grupos (BB, BNDES, Caixa, NAV, ENBPar, Petrobras) = consolidado
+  do grupo no SIEST ("GRUPO …"); decisão do usuário (17/11): seguir o
+  critério do SIEST também para BNDES/Caixa (a pasta do BNDES está em IFRS).
+Leitor corrigido junto: unidade "Em reais mil" (HCPA), "(valores em reais)"
+do sumário das notas (Emgea), "lucro por ação (em R$)" (ENBPar/CPRM),
+"(Em milhares de reais)" no fim de subtítulo longo (ENBPar); a unidade dita
+nas páginas dos demonstrativos prevalece; "PL – Nota 10" (o 10 era lido como
+valor, CBTU). CBTU 2T/3T2025 diz "(Em Reais)" mas está em milhares — erro da
+empresa: precisa teste de coerência com o trimestre anterior.
+Resultado (2025, 144 PDFs): 51,8% → 68,8% dos valores iguais ao SIEST (71%
+sem bancos); AT 87%, RL 83%, LLE 86%, LAIR 84%, Intang 91%. O que falta:
+demonstrativo não lido (layouts: IMBEL, CBTU, EBC, EPE anuais, Codern, CDC,
+DFC ausente em várias), escaneados (OCR), Balanço sem linhas de total
+(Ceasaminas — precisa somar itens), subvenção embutida na receita sem linha
+própria (NUCLEP), bancos (Caixa/BNDES: leitura parcial; BNDES precisa da série
+BR GAAP, não IFRS), receita bruta (33%), dívida (42%).
+
+### Gravação dos informes e indicadores (desde 01/12/2026)
+
+- `demonstrativos/cvm.py` — contas-chave dos CSVs da CVM (leiaute padrão e
+  de bancos), achadas pelo nome dentro do demonstrativo. Validado no SIEST
+  2025: Telebras 160 iguais/0 diferentes, Petrobras 143/16 (convenções: PLR
+  acima do LAIR e variação cambial bruta na receita financeira do SIEST),
+  BNB/BASA ~todas. Subvenção sem linha na DRE: vem da DVA e sai do LARF/FCO
+  (Telebras). **BB fora**: o CSV da CVM é o consolidado IFRS e o "GRUPO BB"
+  do SIEST é BR GAAP (mesma regra do BNDES).
+- `demonstrativos/contas_informes.py` — PDFs (leitor + mapear) e CSVs da CVM
+  → `contas_informes.csv` na pasta da rede (substitui por ora a tabela
+  `estatais_informes`). Cache das linhas lidas em `_cache_linhas` (só PDFs
+  novos são lidos). Rodada de 01/12: 220 documentos; 2026 = 29 empresas no
+  1T, 24 no 2T, 7 no 3T.
+- `benchmark_cvm.py` — DFP da CVM 2023–2025 de todas as companhias abertas
+  não financeiras (~650/ano) → `data/processed/benchmark_cvm_contas.csv`,
+  base dos limiares brasileiros.
+- `indicadores_estatais.py` — série 2008–2026 (SIEST anual 6 dígitos +
+  SIEST trimestral 2025 + prévia dos informes onde não há SIEST), fluxos em
+  12 meses, painel aprovado em 01/12/2026 com escalas de risco FMI e BR.
+  Saída em xlsx/csv (`--saida`); a do texto fica em
+  `Desktop/Estatais_2/02_Dados/indicadores/`. Mapa de códigos de 6 dígitos
+  conferido por identidades (AT = AC + ANC; despesas negativas; leiaute de
+  bancos com financiamento na faixa 300000 e dividendos em 311000). LARF,
+  resultado financeiro, subvenção e aportes só existem desde 2016; dividendos
+  à União desde 2020. Basileia está no SIEST (971200; 590704000 em 2025; a
+  Caixa 3T/4T2025 veio em escala errada). Conferência: fluxo fiscal líquido
+  agregado 2025 = R$ 13,65 bi (SEST: R$ 13,1 bi).
+
+Próximas etapas: (1) continuar o leitor/mapeamento (layouts não lidos;
+Codern/CDRJ/Ceasaminas sem SIEST 2025, sem referência para a checagem de
+plausibilidade); (2) BNDES e BB em BR GAAP (sites de RI) para a prévia;
+(3) BigQuery `estatais_informes` quando houver como manter a tabela;
+(4) OCR (~25 escaneados) depois; (5) `pdfplumber` no Python da rede.
 
 ## Frente 2 — Macroeconomia (reestruturação em andamento)
 
